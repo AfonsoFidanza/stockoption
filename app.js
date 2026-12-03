@@ -2,21 +2,28 @@
 /* ================= utilidades ================= */
 const $=s=>document.querySelector(s);
 const LS={get:(k,d)=>{try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(e){return d}},set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
-let KEY=LS.get('fh_key',''), WL=LS.get('wl',[]), PF=LS.get('pf',[]), CUR=null, SUB='resumo', EDIT=null;
+function normDB(r){r=r||{};return{wl:[],pf:[],key:'',hist:{},alerts:[],sum:{},updated:0,...r,cfg:{notify:false,...(r.cfg||{})}}}
+let DB=normDB(LS.get('so_db',null)||{wl:LS.get('wl',[]),pf:LS.get('pf',[]),key:LS.get('fh_key','')});
+let KEY=DB.key, CUR=null, SUB='resumo', EDIT=null, VIEW='painel';
 const CACHE={}, QUOTES={};
 const lin=(v,bad,good)=>{if(v==null||isNaN(v))return null;const t=(v-bad)/(good-bad);return Math.round(Math.max(0,Math.min(1,t))*100)};
 const avg=a=>{a=a.filter(x=>x!=null&&!isNaN(x));return a.length?Math.round(a.reduce((s,x)=>s+x,0)/a.length):null};
 const pick=(m,ks)=>{for(const k of ks){const v=m?.[k];if(v!=null&&v!==''&&!isNaN(v))return +v}return null};
 const f=(v,t)=>v==null||isNaN(v)?'—':t==='%'?v.toFixed(1).replace('.',',')+'%':t==='x'?v.toFixed(1).replace('.',',')+'x':t==='$'?v.toLocaleString('pt-PT',{minimumFractionDigits:2,maximumFractionDigits:2}):(+v).toFixed(2).replace('.',',');
+const fe=v=>v==null||isNaN(v)?'—':v.toLocaleString('pt-PT',{style:'currency',currency:'EUR'});
+const sg=v=>v==null||isNaN(v)?'':v>=0?'+':'';
 const day=d=>new Date(Date.now()-d*864e5).toISOString().slice(0,10);
+const today=()=>new Date().toISOString().slice(0,10);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function verdict(s){if(s==null)return{t:'Sem dados',c:'so-n'};if(s>=65)return{t:'Investir',c:'so-g'};if(s>=45)return{t:'Aguardar',c:'so-a'};return{t:'Não investir',c:'so-r'}}
+function hzv(s){if(s==null)return{t:'Sem dados',c:'so-n'};if(s>=65)return{t:'Favorável',c:'so-g'};if(s>=45)return{t:'Neutro',c:'so-a'};return{t:'Desfavorável',c:'so-r'}}
 const badge=s=>{const v=verdict(s);return `<span class="so-badge ${v.c}">${v.t}${s!=null?' · '+s:''}</span>`};
+const hzb=(l,s)=>{const v=hzv(s);return `<span class="so-badge ${v.c}">${l}: ${v.t}</span>`};
 const col=s=>s==null?'#8C94A0':s>=65?'var(--income)':s>=45?'var(--warn)':'var(--expense)';
 const barH=s=>`<div class="gauge-track" style="height:8px;margin:6px 0 0;"><div class="gauge-fill" style="width:${s??0}%;background:${col(s)}"></div></div>`;
 const ref=r=>r.doi?`${esc(r.t)} <a href="https://doi.org/${r.doi}" target="_blank">doi:${r.doi}</a>`:esc(r.t);
-function status(t,ok){const el=$('#tb-sync');el.querySelector('span').textContent=t;el.classList.toggle('ok',!!ok)}
-let tT;function toast(t){const el=$('#toast');el.textContent=t;el.classList.add('show');clearTimeout(tT);tT=setTimeout(()=>el.classList.remove('show'),2600)}
+function status(t){const el=$('#upd');if(el)el.textContent=t}
+let tT;function toast(t){const el=$('#toast');el.textContent=t;el.classList.add('show');clearTimeout(tT);tT=setTimeout(()=>el.classList.remove('show'),3000)}
 const tick=s=>`'${esc(s).replace(/\\/g,'')}'`;
 
 /* ================= API Finnhub com limite (60/min no plano grátis) ================= */
@@ -48,7 +55,7 @@ async function loadAll(s){
  if(q?.c)QUOTES[s]=q;
  d.m=extract(d.raw.metric||{});
  CACHE[s]=d;await loadNews(s,true);
- analyse(d);LS.set('sum_'+s,{score:d.global,name:d.p.name||s,ts:d.ts});
+ analyse(d);DB.sum[s]={score:d.global,name:d.p.name||s,cur:d.p.currency||'',ind:d.p.finnhubIndustry||''};
  status('Análise de '+s+' atualizada às '+new Date().toLocaleTimeString('pt-PT'));
  return d;
 }
@@ -58,7 +65,7 @@ async function loadNews(s,quiet){
  let sec=[];for(const pr of d.peers){const n=await safe(api('company-news',{symbol:pr,from:day(7),to:day(0)}))||[];sec=sec.concat(n.slice(0,10).map(x=>({...x,peer:pr})))}
  const ded=a=>{const seen=new Set();return a.filter(x=>{const k=(x.headline||'').toLowerCase();if(!k||seen.has(k))return false;seen.add(k);return true}).sort((a,b)=>b.datetime-a.datetime)};
  d.newsC=ded(cn).slice(0,40).map(scoreNews);d.newsS=ded(sec).slice(0,40).map(scoreNews);d.newsTs=Date.now();
- if(!quiet){analyse(d);if(CUR===s)renderEmpresa();renderCarteira()}
+ if(!quiet){analyse(d);postAnalyse(s);if(CUR===s&&VIEW==='empresa')renderEmpresa();renderCarteira()}
 }
 
 /* ================= métricas ================= */
@@ -204,44 +211,143 @@ function outlook(d){
  return{s,lab,conf,txt}}
 
 
+/* ================= guardar e sincronizar (Firebase opcional) ================= */
+let syncOn=false,pushT,started=false;
+function save(){DB.updated=Date.now();LS.set('so_db',DB);KEY=DB.key;syncPush()}
+function syncPush(){if(!syncOn)return;clearTimeout(pushT);pushT=setTimeout(()=>window.firebaseBridge.saveData(JSON.parse(JSON.stringify(DB))).then(()=>setSync('ok')).catch(e=>{setSync('erro');toast('Não foi possível guardar na nuvem ('+(e.code||e.message)+')')}),800)}
+function setSync(st){const el=$('#tb-sync');el.classList.remove('ok','local');el.classList.add(st==='ok'?'ok':'local');el.querySelector('span').textContent=st==='ok'?'sincronizado':st==='erro'?'erro na nuvem':'só neste dispositivo';const c=$('#cfg-sync');if(c)c.innerHTML=st==='ok'?'✔ Ligado à nuvem: os dados estão iguais em todos os teus dispositivos.':st==='erro'?'⚠️ Erro a ligar à nuvem. A usar os dados deste dispositivo.':(window.firebaseBridge?.configured?'Estás a usar a app sem login: os dados ficam só neste dispositivo.':'A nuvem ainda não está configurada: os dados ficam só neste dispositivo.')}
+function startAuth(){
+ const fb=window.firebaseBridge;
+ if(!fb||!fb.configured||LS.get('so_local',false)){$('#login-overlay').style.display='none';setSync('local');start();return}
+ fb.onAuthChanged(u=>{if(u){$('#login-overlay').style.display='none';attach()}else{$('#login-overlay').style.display='flex'}});
+}
+function attach(){
+ syncOn=true;setSync('ok');
+ window.firebaseBridge.subscribe(snap=>{const r=snap.exists()?snap.data():null;
+  if(r&&(r.updated||0)>(DB.updated||0)){DB=normDB(r);LS.set('so_db',DB);KEY=DB.key;$('#cfg-key').value=KEY;if(started){renderAll();if(KEY&&!timers.length)boot()}}
+  else if(!r||(DB.updated||0)>(r.updated||0))syncPush();
+  setSync('ok');if(!started)start()},
+ e=>{syncOn=false;setSync('erro');toast('Sem acesso à nuvem ('+(e.code||'erro')+'). A usar os dados deste dispositivo.');if(!started)start()});
+}
+$('#login-btn').addEventListener('click',()=>{const e=$('#login-email').value.trim(),p=$('#login-password').value;$('#login-error').style.display='none';window.firebaseBridge.signIn(e,p).catch(err=>{$('#login-error').textContent='Não foi possível entrar ('+(err.code||'erro')+'). Confirma o email e a password.';$('#login-error').style.display='block'})});
+$('#login-local-only').addEventListener('click',e=>{e.preventDefault();LS.set('so_local',true);$('#login-overlay').style.display='none';setSync('local');start()});
+$('#btn-logout').addEventListener('click',()=>{if(LS.get('so_local',false)){LS.set('so_local',false);location.reload()}else if(window.firebaseBridge?.configured)window.firebaseBridge.signOut().then(()=>location.reload());else toast('A nuvem ainda não está configurada')});
+
+/* ================= câmbio (BCE, via Frankfurter) e S&P 500 ================= */
+let FX={EUR:1},SPY={q:null,r52:null,ts:0};
+async function loadFX(){for(const u of['https://api.frankfurter.dev/v1/latest?base=EUR','https://api.frankfurter.app/latest?from=EUR']){try{const r=await fetch(u);if(r.ok){const j=await r.json();FX={EUR:1,...j.rates};return}}catch(e){}}}
+function eur(v,cur){if(v==null||isNaN(v))return null;cur=(cur||'USD').toUpperCase();if(cur==='GBX'){v/=100;cur='GBP'}if(cur==='EUR')return v;return FX[cur]?v/FX[cur]:null}
+async function loadSPY(){if(SPY.q&&Date.now()-SPY.ts<3600e3)return;const q=await safe(api('quote',{symbol:'SPY'}));const m=await safe(api('stock/metric',{symbol:'SPY',metric:'all'}));SPY={q:q?.c?q:SPY.q,r52:pick(m?.metric,['52WeekPriceReturnDaily']),ts:Date.now()}}
+
+/* ================= análise extra: prazos, sinal, resumo simples ================= */
+const HZ=['Anos','1 a 3 anos','1 ano','Anos','Anos','3 a 12 meses','Anos','Anos'];
+const joinPT=a=>a.length<2?a.join(''):a.slice(0,-1).join(', ')+' e '+a[a.length-1];
+async function loadCal(s){const r=await safe(api('calendar/earnings',{from:day(0),to:new Date(Date.now()+120*864e5).toISOString().slice(0,10),symbol:s}));const e=(r?.earningsCalendar||[]).filter(x=>x.symbol===s&&x.date>=today()).sort((a,b)=>a.date.localeCompare(b.date))[0];if(CACHE[s])CACHE[s].cal=e||null}
+async function analyseFull(s){await loadAll(s);await loadCal(s);postAnalyse(s);save()}
+async function ensure(s,force){if(force||!CACHE[s]?.out||Date.now()-CACHE[s].ts>3600e3)await analyseFull(s);return CACHE[s]}
+function horizons(d){
+ const st=d.ST,longIdx=[0,1,2,3,4,6].concat(d.m.dy>0?[7]:[]);
+ d.long=avg(longIdx.map(i=>st[i].score));
+ const mom=st[5].score,news=d.out.s==null?null:Math.round((d.out.s+100)/2),an=d.F.find(x=>x.id==='anal').score,su=d.F.find(x=>x.id==='surp').score;
+ d.short=avg([mom,mom,news,an,su]);
+}
+function signal(d){
+ const inv=d.ST.filter(x=>x.score>=65).length,neg=d.out.s!=null&&d.out.s<-20,pos=d.out.s!=null&&d.out.s>20,g=d.global;
+ if(g==null)return{k:'n',t:'Sem dados suficientes',x:'A Finnhub não devolveu indicadores suficientes para esta empresa.'};
+ if(g>=65&&inv>=4&&!neg)return{k:'g',t:'Sinal forte para investir',x:`Os três sinais concordam: nota boa (${g}), ${inv} de 8 estratégias dizem "Investir" e as notícias não são negativas.`};
+ if(g<45&&inv<=1&&!pos)return{k:'r',t:'Sinal forte para evitar',x:`Os três sinais concordam: nota baixa (${g}), só ${inv} estratégia${inv===1?'':'s'} a favor e as notícias não ajudam.`};
+ if(g>=65){const r=[];if(inv<4)r.push(`só ${inv} de 8 estratégias concordam`);if(neg)r.push('as notícias recentes são negativas');return{k:'a',t:'Sinal misto: não decidas só pela nota',x:`A nota é boa (${g}), mas ${joinPT(r)}. Confirma antes de decidir.`}}
+ if(g<45){const r=[];if(inv>1)r.push(`${inv} estratégias são favoráveis`);if(pos)r.push('as notícias são positivas');return{k:'a',t:'Sinal misto',x:`A nota é baixa (${g}), mas ${joinPT(r)}. A situação pode estar a mudar: acompanha.`}}
+ return{k:'a',t:'Sem sinal claro',x:`Nota intermédia (${g}) e ${inv} de 8 estratégias a favor. O melhor é aguardar por sinais mais claros.`};
+}
+function plain(d){
+ const L={val:['está barata','está cara'],rent:['é muito rentável','tem pouca rentabilidade'],cresc:['está a crescer bem','está a crescer pouco'],saude:['tem contas sólidas','tem dívida ou liquidez a vigiar'],mom:['o preço está a subir','o preço está a cair'],risco:['oscila pouco','oscila muito']};
+ const g=[],b=[];d.F.forEach(x=>{const l=L[x.id];if(!l||x.score==null)return;if(x.score>=65)g.push(l[0]);else if(x.score<45)b.push(l[1])});
+ let t=(d.p.name||d.s)+(g.length?' '+joinPT(g):'')+(b.length?(g.length?', mas ':' ')+joinPT(b):'');if(!g.length&&!b.length)t+=' tem indicadores medianos';
+ return t+'.';
+}
+const weekKey=()=>{const n=new Date(),s=new Date(n.getFullYear(),0,1);return n.getFullYear()+'-'+Math.ceil(((n-s)/864e5+s.getDay()+1)/7)};
+
+/* ================= alertas ================= */
+let NEW=[];
+function addAlert(id,s,k,t,x){if(DB.alerts.some(a=>a.id===id))return;const a={id,s,k,t,x,ts:Date.now(),read:false};DB.alerts.unshift(a);DB.alerts=DB.alerts.slice(0,150);NEW.push(a)}
+function flushAlerts(){if(!NEW.length)return;
+ if(DB.cfg.notify&&'Notification' in window&&Notification.permission==='granted')NEW.slice(0,3).forEach(a=>{try{new Notification('StockOption'+(a.s?' · '+a.s:''),{body:a.t,icon:'icon-192.png'})}catch(e){}});
+ NEW=[];save();renderBadge();if(VIEW==='alertas')renderAlertas();if(VIEW==='painel')renderPainel()}
+function postAnalyse(s){
+ const d=CACHE[s];if(!d?.out)return;horizons(d);d.sig=signal(d);d.plain=plain(d);
+ const H=DB.hist[s]=DB.hist[s]||{},dates=Object.keys(H).sort(),prev=dates.filter(x=>x<today()).pop(),wk=weekKey();
+ if(d.global!=null){H[today()]=d.global;if(dates.length>400)delete H[dates[0]]}
+ if(prev&&d.global!=null){const a=verdict(H[prev]).t,b=verdict(d.global).t;if(a!==b)addAlert(`${s}-v-${today()}`,s,b==='Investir'?'g':b==='Não investir'?'r':'a',`${s} passou de "${a}" para "${b}"`,`A nota mudou de ${H[prev]} para ${d.global}. Vê o que mudou nos Fatores.`)}
+ if(d.sig.k==='g'||d.sig.k==='r')addAlert(`${s}-sig-${d.sig.k}-${wk}`,s,d.sig.k,`${s}: ${d.sig.t}`,d.sig.x);
+ else if(d.global>=65)addAlert(`${s}-mix-${wk}`,s,'a',`${s}: ${d.sig.t}`,d.sig.x);
+ if(d.short!=null&&d.long!=null&&Math.abs(d.short-d.long)>=25){const gs=d.short>d.long;addAlert(`${s}-hz-${gs?'s':'l'}-${wk}`,s,'i',`${s}: ${gs?'boa para meses, não para anos':'boa para anos, não para meses'}`,gs?`Curto prazo ${d.short} contra longo prazo ${d.long}. A tendência e as notícias estão boas, mas as estratégias de longo prazo (Graham, Buffett…) não concordam. Serve mais a quem pensa em meses.`:`Longo prazo ${d.long} contra curto prazo ${d.short}. Os fundamentos são bons, mas o momento (tendência e notícias) não. Serve mais a quem pensa em anos e aguenta oscilações.`)}
+ if(d.cal){const n=Math.round((new Date(d.cal.date)-new Date(today()))/864e5);if(n>=0&&n<=7)addAlert(`${s}-earn-${d.cal.date}`,s,'i',`${s} apresenta resultados ${n===0?'hoje':n===1?'amanhã':'daqui a '+n+' dias'}`,`Data: ${new Date(d.cal.date).toLocaleDateString('pt-PT')}${d.cal.hour==='bmo'?' (antes da abertura da bolsa)':d.cal.hour==='amc'?' (depois do fecho da bolsa)':''}. É normal o preço mexer muito nesses dias.`)}
+ if(d.nc.n>=5&&d.nc.score<=-30)addAlert(`${s}-news-${today()}`,s,'r',`${s}: notícias muito negativas`,`O tom das ${d.nc.n} notícias recentes está em ${d.nc.score} (de −100 a +100). Vê o separador Notícias e cenários.`);
+ flushAlerts();
+}
+function pfStats(){
+ const rows=DB.pf.map(p=>{const d=CACHE[p.s]?.out?CACHE[p.s]:null,cur=d?.p?.currency||p.cur||DB.sum[p.s]?.cur||'USD',q=QUOTES[p.s]||d?.q||{},px=q.c??null,val=px!=null?px*p.qty:null,cost=p.price*p.qty;
+  return{p,d,cur,px,val,cost,gain:val!=null?val-cost:null,gp:val!=null&&cost?(val-cost)/cost*100:null,valE:eur(val??cost,cur),costE:eur(cost,cur),ind:d?.p?.finnhubIndustry||DB.sum[p.s]?.ind||'Outro'}});
+ const tv=rows.reduce((s,r)=>s+(r.valE||0),0),tc=rows.reduce((s,r)=>s+(r.costE||0),0);
+ rows.forEach(r=>r.w=tv?(r.valE||0)/tv*100:0);
+ const sec={};rows.forEach(r=>sec[r.ind]=(sec[r.ind]||0)+(r.valE||0));
+ let spyW=0,spyT=0,myT=0;rows.forEach(r=>{if(r.p.spy0&&SPY.q?.c&&r.gp!=null){const w=r.costE||0;spyT+=w*(SPY.q.c/r.p.spy0-1)*100;myT+=w*r.gp;spyW+=w}});
+ return{rows,tv,tc,sec,vsMe:spyW?myT/spyW:null,vsSpy:spyW?spyT/spyW:null};
+}
+function pfAlerts(){const st=pfStats(),wk=weekKey();if(!st.rows.length)return;
+ st.rows.forEach(r=>{if(DB.pf.length>1&&r.w>25)addAlert(`pf-conc-${r.p.s}-${wk}`,r.p.s,'a',`${r.p.s} pesa ${f(r.w,'%')} da tua carteira`,'Ter mais de 25% numa só empresa aumenta o risco. Diversificar reduz o risco sem reduzir necessariamente o retorno esperado (Markowitz, 1952).');
+  if(r.gp!=null&&r.gp<=-20&&r.d&&r.d.global!=null&&r.d.global<45)addAlert(`pf-loss-${r.p.s}-${wk}`,r.p.s,'r',`${r.p.s}: perda de ${f(r.gp,'%')} e nota fraca`,`A empresa está com nota ${r.d.global}. Decide pelo que esperas daqui para a frente, não pelo preço a que compraste.`);
+  if(r.gp!=null&&r.gp>=30&&r.d&&r.d.global!=null&&r.d.global<45)addAlert(`pf-gain-${r.p.s}-${wk}`,r.p.s,'a',`${r.p.s}: ganho de ${f(r.gp,'%')} com nota fraca`,'Podes vender parte e garantir esse ganho.')});
+ if(DB.pf.length>1&&st.tv)Object.entries(st.sec).forEach(([k,v])=>{const w=v/st.tv*100;if(w>40)addAlert(`pf-sec-${k}-${wk}`,'','a',`${f(w,'%')} da carteira está num só setor (${k})`,'Se esse setor tiver um mau momento, a carteira toda sofre. Considera empresas de outros setores.')});
+ flushAlerts();
+}
+
 /* ================= navegação (igual ao PerFin) ================= */
 const MS_ICON={};
 document.querySelectorAll('.navlist button[data-view]').forEach(b=>{MS_ICON[b.dataset.view]=b.querySelector('svg').outerHTML.replace(/width="20" height="20"/,'width="26" height="26"')});
-function switchView(v){
+function switchView(v){VIEW=v;
  document.querySelectorAll('.navlist button[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===v));
  document.querySelectorAll('.view').forEach(s=>s.classList.toggle('active',s.dataset.v===v));
- closeMoreSheet();window.scrollTo(0,0);
- if(v==='painel')renderPainel();if(v==='carteira')renderCarteira();if(v==='empresa')renderEmpresa();
+ closeMoreSheet();window.scrollTo(0,0);renderView();
 }
+function renderView(){({painel:renderPainel,carteira:renderCarteira,empresa:renderEmpresa,alertas:renderAlertas,comparar:renderComparar})[VIEW]?.()}
+function renderAll(){renderBadge();renderView()}
 document.querySelectorAll('.navlist button[data-view]').forEach(b=>b.addEventListener('click',()=>switchView(b.dataset.view)));
 function openMoreSheet(){
- const g=$('#ms-grid'),cur=document.querySelector('.view.active').dataset.v;
- g.innerHTML=[...document.querySelectorAll('.navlist button[data-view]')].map(b=>`<button type="button" data-v="${b.dataset.view}" class="${b.dataset.view===cur?'on':''}"><i>${MS_ICON[b.dataset.view]}</i><span>${b.textContent.trim()}</span></button>`).join('');
+ const g=$('#ms-grid'),un=DB.alerts.filter(a=>!a.read).length;
+ g.innerHTML=[...document.querySelectorAll('.navlist button[data-view]')].map(b=>`<button type="button" data-v="${b.dataset.view}" class="${b.dataset.view===VIEW?'on':''}"><i>${MS_ICON[b.dataset.view]}</i><span>${b.querySelector('.nl').textContent}${b.dataset.view==='alertas'&&un?` (${un})`:''}</span></button>`).join('');
  g.querySelectorAll('button').forEach(b=>b.onclick=()=>switchView(b.dataset.v));
  const sh=$('#more-sheet');sh.classList.add('show');sh.setAttribute('aria-hidden','false');
 }
 function closeMoreSheet(){const sh=$('#more-sheet');sh.classList.remove('show');sh.setAttribute('aria-hidden','true')}
 $('#more-sheet .ms-scrim').addEventListener('click',closeMoreSheet);
 $('#bottom-nav button').addEventListener('click',openMoreSheet);
+$('#so-bell').addEventListener('click',()=>switchView('alertas'));
+function renderBadge(){const n=DB.alerts.filter(a=>!a.read).length;$('#nav-alert-dot').style.display=n?'':'none';$('#so-bell-n').textContent=n;$('#so-bell-n').style.display=n?'':'none'}
 
 /* ================= cotações ================= */
-const allSyms=()=>[...new Set([...WL,...PF.map(p=>p.s)])];
+const allSyms=()=>[...new Set([...DB.wl,...DB.pf.map(p=>p.s)])];
 async function refreshQuotes(){
  if(!KEY)return;
- for(const s of allSyms()){const q=await safe(api('quote',{symbol:s}));if(q&&q.c){QUOTES[s]=q;if(CACHE[s])CACHE[s].q=q}}
- renderPainel();renderCarteira();if(CUR&&CACHE[CUR])renderHead();
- status('atualizado '+new Date().toLocaleTimeString('pt-PT',{hour:'2-digit',minute:'2-digit'}),true);
+ for(const s of allSyms()){const q=await safe(api('quote',{symbol:s}));if(q&&q.c){QUOTES[s]=q;if(CACHE[s])CACHE[s].q=q;if(Math.abs(q.dp)>=5)addAlert(`${s}-mv-${today()}`,s,q.dp>0?'g':'r',`${s} ${q.dp>0?'sobe':'desce'} ${f(Math.abs(q.dp),'%')} hoje`,'Um movimento forte num só dia. Vê as notícias para perceber porquê antes de reagir.')}}
+ const sq=await safe(api('quote',{symbol:'SPY'}));if(sq?.c)SPY.q=sq;
+ flushAlerts();
+ if(VIEW==='painel')renderPainel();if(VIEW==='carteira')renderCarteira();if(VIEW==='empresa'&&CUR&&CACHE[CUR])renderHead();
+ status('Última atualização: '+new Date().toLocaleTimeString('pt-PT',{hour:'2-digit',minute:'2-digit'}));
 }
-async function ensure(s,force){if(force||!CACHE[s]||Date.now()-CACHE[s].ts>3600e3)await loadAll(s);return CACHE[s]}
 
 /* ================= painel ================= */
 const kpi=(l,v,s)=>`<div class="kpi"><div class="k-lbl">${l}</div><div class="k-val">${v}</div><div class="k-sub">${s}</div></div>`;
+const KCOL={g:'inc',r:'exp',a:'warn',i:'neu',n:'neu'};
+const alertRow=a=>`<div class="lr so-nr ${KCOL[a.k]}${a.read?' so-read':''}"><div class="lr-dot">${a.k==='g'?'↑':a.k==='r'?'↓':a.k==='a'?'!':'i'}</div><div class="lr-main"><div class="lr-t" style="white-space:normal;">${esc(a.t)}</div><div class="lr-s" style="white-space:normal;">${esc(a.x)}</div><div class="micro">${new Date(a.ts).toLocaleString('pt-PT',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'})}${a.s?` · <a href="#" onclick="event.preventDefault();openCo(${tick(a.s)})">ver ${esc(a.s)}</a>`:''}</div></div></div>`;
 function renderPainel(){
- const sums=WL.map(s=>LS.get('sum_'+s,null));
- $('#p-kpis').innerHTML=kpi('Empresas seguidas',WL.length,'escolhidas por ti')+kpi('Para investir',sums.filter(x=>x&&x.score>=65).length,'nota ≥ 65')+kpi('Para evitar',sums.filter(x=>x&&x.score<45).length,'nota abaixo de 45');
- $('#p-list').innerHTML=WL.length?WL.map(s=>{const q=QUOTES[s],sm=LS.get('sum_'+s,null),cls=!q?'neu':q.dp>=0?'inc':'exp';
-  return `<div class="lr so-lr ${cls}" onclick="openCo(${tick(s)})"><div class="lr-dot">${esc(s[0])}</div><div class="lr-main"><div class="lr-t">${esc(s)} <span class="lr-note">· ${esc(sm?.name||'')}</span></div><div class="lr-s">${sm?badge(sm.score):'<span class="so-badge so-n">a analisar…</span>'}</div></div>
-  <div class="lr-amt"><b>${q?f(q.c,'$'):'…'}</b><small>${q?(q.dp>=0?'+':'')+f(q.dp,'%')+' hoje':''}</small></div><div class="lr-act"><button class="icon-btn" title="Remover" onclick="event.stopPropagation();rmT(${tick(s)})">✕</button></div></div>`}).join(''):'<div class="empty">Ainda não adicionaste empresas. Procura uma em cima.</div>';
+ const st=pfStats(),un=DB.alerts.filter(a=>!a.read);
+ $('#p-kpis').innerHTML=kpi('Empresas seguidas',DB.wl.length,'escolhidas por ti')+kpi('A tua carteira',fe(st.tv),DB.pf.length?`${sg(st.tv-st.tc)}${fe(st.tv-st.tc)} desde a compra`:'ainda sem compras')+kpi('Alertas por ler',un.length,un.length?'vê em baixo':'está tudo em dia');
+ $('#p-alerts').innerHTML=un.length?un.slice(0,4).map(alertRow).join('')+`<div style="margin-top:10px;"><button class="btn small secondary" onclick="switchView('alertas')">Ver todos os alertas</button></div>`:'<div class="empty" style="padding:16px;">Sem alertas novos.</div>';
+ $('#p-list').innerHTML=DB.wl.length?DB.wl.map(s=>{const q=QUOTES[s],sm=DB.sum[s],d=CACHE[s]?.out?CACHE[s]:null,cls=!q?'neu':q.dp>=0?'inc':'exp';
+  return `<div class="lr so-lr ${cls}" onclick="openCo(${tick(s)})"><div class="lr-dot">${esc(s[0])}</div><div class="lr-main"><div class="lr-t">${esc(s)} <span class="lr-note">· ${esc(sm?.name||'')}</span></div><div class="lr-s so-tags">${sm?badge(sm.score):'<span class="so-badge so-n">a analisar…</span>'}${d?hzb('Meses',d.short)+hzb('Anos',d.long):''}</div></div>
+  <div class="lr-amt"><b>${q?f(q.c,'$'):'…'}</b><small>${q?sg(q.dp)+f(q.dp,'%')+' hoje':''}</small></div><div class="lr-act"><button class="icon-btn" title="Remover" onclick="event.stopPropagation();rmT(${tick(s)})">✕</button></div></div>`}).join(''):'<div class="empty">Ainda não adicionaste empresas. Procura uma em cima.</div>';
 }
 let sT;$('#q').addEventListener('input',()=>{clearTimeout(sT);sT=setTimeout(search,400)});
 async function search(){
@@ -250,84 +356,104 @@ async function search(){
  const r=await safe(api('search',{q}));
  $('#sres').innerHTML=(r?.result||[]).slice(0,8).map(x=>`<button type="button" class="so-sr" onclick="addT(${tick(x.symbol)})"><b>${esc(x.symbol)}</b> · ${esc(x.description)}</button>`).join('')||'<div class="helptext">Sem resultados.</div>';
 }
-function addT(s){if(!WL.includes(s)){WL.push(s);LS.set('wl',WL)}$('#q').value='';$('#sres').innerHTML='';renderPainel();openCo(s)}
-function rmT(s){WL=WL.filter(x=>x!==s);LS.set('wl',WL);renderPainel()}
+function addT(s){if(!DB.wl.includes(s)){DB.wl.push(s);save()}$('#q').value='';$('#sres').innerHTML='';openCo(s)}
+function rmT(s){DB.wl=DB.wl.filter(x=>x!==s);save();renderPainel()}
+
+/* ================= alertas (página) ================= */
+function renderAlertas(){
+ const a=DB.alerts;$('#a-list').innerHTML=a.length?a.map(alertRow).join(''):'<div class="empty">Ainda não há alertas. Aparecem aqui quando algo importante muda nas tuas empresas ou na tua carteira.</div>';
+ if(a.some(x=>!x.read)){a.forEach(x=>x.read=true);setTimeout(()=>{save();renderBadge()},1500)}
+}
+$('#a-clear').addEventListener('click',()=>{DB.alerts=[];save();renderAlertas();renderBadge()});
 
 /* ================= carteira ================= */
-function posAdvice(p,d){
- if(d&&!d.out)d=null;
- const q=QUOTES[p.s]||d?.q||{},px=q.c,val=px!=null?px*p.qty:null,cost=p.price*p.qty,gain=val!=null?val-cost:null,gp=val!=null&&cost?gain/cost*100:null;
- if(!d)return{px,val,cost,gain,gp,t:'A analisar…',c:'so-n',why:[]};
+function posAdvice(r){
+ const d=r.d;if(!d)return{t:'A analisar…',c:'so-n',why:[]};
  const s=d.global,o=d.out.s??0,why=[];let t,c;
- if(s==null)return{px,val,cost,gain,gp,t:'Sem dados suficientes',c:'so-n',why:['A Finnhub não devolveu indicadores para esta empresa (no plano grátis isto acontece sobretudo fora dos EUA).']};
+ if(s==null)return{t:'Sem dados suficientes',c:'so-n',why:['A Finnhub não devolveu indicadores para esta empresa (no plano grátis acontece sobretudo fora dos EUA).']};
  if(s>=65&&o>=-20){t='Manter · pode reforçar';c='so-g';why.push(`A empresa tem boa nota (${s}) e as notícias não são negativas.`)}
  else if(s>=45&&o>=-20){t='Manter e acompanhar';c='so-a';why.push(`Nota intermédia (${s}): sem sinais fortes para comprar mais nem para vender.`)}
- else if(s>=45){t='Manter com cautela';c='so-a';why.push(`Nota razoável (${s}), mas as notícias e a tendência recentes são negativas (${o}). Vale a pena acompanhar de perto.`)}
- else if(o>20){t='Rever — sinais mistos';c='so-a';why.push(`Os indicadores são fracos (${s}), mas as notícias estão positivas (${o}). Confirma se a melhoria é real antes de decidir.`)}
+ else if(s>=45){t='Manter com cautela';c='so-a';why.push(`Nota razoável (${s}), mas as notícias e a tendência recentes são negativas (${o}). Acompanha de perto.`)}
+ else if(o>20){t='Rever: sinais mistos';c='so-a';why.push(`Os indicadores são fracos (${s}), mas as notícias estão positivas (${o}). Confirma se a melhoria é real antes de decidir.`)}
  else{t='Considerar vender';c='so-r';why.push(`Indicadores fracos (${s}) e sem notícias positivas a compensar (${o}).`)}
- if(gp!=null&&gp>=30&&s<45)why.push(`Tens um ganho de ${f(gp,'%')}: podes vender parte e ficar com esse ganho garantido.`);
- if(gp!=null&&gp<0&&c==='so-r')why.push('Está em perda, mas o preço a que compraste não deve pesar na decisão. Estudos mostram que os investidores tendem a manter tempo demais as ações que perdem e a vender cedo demais as que ganham (o chamado "efeito disposição").');
- if(gp!=null&&gp>0&&c==='so-g')why.push('Está a ganhar e os fundamentos continuam bons: vender só por estar a ganhar é um erro comum (efeito disposição).');
+ why.push(`<b>${d.sig.t}.</b> ${d.sig.x}`);
+ if(d.short!=null&&d.long!=null)why.push(`Para os próximos meses: <b>${hzv(d.short).t}</b> (${d.short}). Para os próximos anos: <b>${hzv(d.long).t}</b> (${d.long}).`);
+ if(r.gp!=null&&r.gp>=30&&s<45)why.push(`Tens um ganho de ${f(r.gp,'%')}: podes vender parte e garantir esse ganho.`);
+ if(r.gp!=null&&r.gp<0&&c==='so-r')why.push('Está em perda, mas o preço a que compraste não deve pesar na decisão. Os investidores tendem a manter tempo demais o que perde e a vender cedo demais o que ganha (efeito disposição).');
+ if(r.gp!=null&&r.gp>0&&c==='so-g')why.push('Está a ganhar e os fundamentos continuam bons. Vender só por estar a ganhar é um erro comum (efeito disposição).');
  const th=d.nc?.themes?.[0];if(th)why.push(`Tema mais falado nas notícias: <b>${th.k}</b> (${th.n} notícias, tom ${th.s>15?'positivo':th.s<-15?'negativo':'misto'}).`);
- return{px,val,cost,gain,gp,t,c,why};
+ if(d.cal)why.push(`Próximos resultados: <b>${new Date(d.cal.date).toLocaleDateString('pt-PT')}</b>.`);
+ return{t,c,why};
 }
+const PAL=['#3D6B8C','#1F8B5C','#C98A2E','#A85C82','#B14A3E','#6d4cff','#0e7490','#8C94A0'];
+function donut(entries,total){let acc=0;const R=70,C=2*Math.PI*R;
+ const segs=entries.map(([k,v],i)=>{const frac=v/total,seg=`<circle r="${R}" cx="95" cy="95" fill="none" stroke="${PAL[i%PAL.length]}" stroke-width="30" stroke-dasharray="${frac*C} ${C}" stroke-dashoffset="${-acc*C}" transform="rotate(-90 95 95)"/>`;acc+=frac;return seg}).join('');
+ return `<div class="dn"><svg class="dn-svg" viewBox="0 0 190 190">${segs}</svg><div class="dn-leg">${entries.map(([k,v],i)=>`<div class="dn-row"><span class="dn-dot" style="background:${PAL[i%PAL.length]}"></span><span class="dn-name">${esc(k)}</span><span class="dn-val"><b>${f(v/total*100,'%')}</b><em>${fe(v)}</em></span></div>`).join('')}</div></div>`}
 function renderCarteira(){
- if(!$('#c-list'))return;
- const rows=PF.map(p=>({p,a:posAdvice(p,CACHE[p.s])}));
- const tv=rows.reduce((s,r)=>s+(r.a.val??r.a.cost),0),tc=rows.reduce((s,r)=>s+r.a.cost,0),tg=tv-tc;
- $('#c-kpis').innerHTML=kpi('Valor atual',f(tv,'$'),`${PF.length} posições`)+kpi('Investido',f(tc,'$'),'preço de compra × quantidade')+kpi('Ganho / perda',`<span class="${tg>=0?'pos':'neg'}">${tg>=0?'+':''}${f(tg,'$')}</span>`,tc?(tg>=0?'+':'')+f(tg/tc*100,'%'):'—');
- if(!PF.length){$('#c-list').innerHTML='<div class="card"><div class="empty">Ainda não registaste nenhuma compra.</div></div>';return}
- $('#c-list').innerHTML=rows.map(({p,a})=>{const d=CACHE[p.s]?.out?CACHE[p.s]:null,w=tv?(a.val??a.cost)/tv*100:0;
-  const conc=PF.length>1&&w>25?`<div class="warn-item" style="margin-top:10px;"><span class="dot">●</span><span>Esta posição pesa <b>${f(w,'%')}</b> da carteira. Ter muito dinheiro numa só empresa aumenta o risco; diversificar reduz o risco sem reduzir necessariamente o retorno esperado.</span></div>`:'';
+ if(!$('#c-list')||VIEW!=='carteira')return;
+ const st=pfStats(),tg=st.tv-st.tc;
+ $('#c-kpis').innerHTML=kpi('Valor atual',fe(st.tv),`${DB.pf.length} posições · em euros`)+kpi('Investido',fe(st.tc),'à taxa de câmbio de hoje')+kpi('Ganho / perda',`<span class="${tg>=0?'pos':'neg'}">${sg(tg)}${fe(tg)}</span>`,st.tc?sg(tg)+f(tg/st.tc*100,'%'):'—')+kpi('Contra o S&P 500',st.vsMe==null?'—':`<span class="${st.vsMe>=st.vsSpy?'pos':'neg'}">${sg(st.vsMe-st.vsSpy)}${f(st.vsMe-st.vsSpy,'%')}</span>`,st.vsMe==null?'mede-se a partir do registo':`tu ${sg(st.vsMe)}${f(st.vsMe,'%')} · índice ${sg(st.vsSpy)}${f(st.vsSpy,'%')}`);
+ const secE=Object.entries(st.sec).filter(x=>x[1]>0).sort((a,b)=>b[1]-a[1]);
+ $('#c-sec').innerHTML=secE.length?donut(secE,st.tv)+'<p class="helptext">Se um setor passar de 40% da carteira, recebes um alerta.</p>':'<div class="empty" style="padding:16px;">Aparece quando registares compras.</div>';
+ if(!DB.pf.length){$('#c-list').innerHTML='<div class="card"><div class="empty">Ainda não registaste nenhuma compra.</div></div>';return}
+ $('#c-list').innerHTML=st.rows.map(r=>{const p=r.p,d=r.d,a=posAdvice(r),spy=p.spy0&&SPY.q?.c?(SPY.q.c/p.spy0-1)*100:null;
   return `<div class="card"><div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start;">
-   <div><div class="card-title" style="margin:0 0 4px;">${esc(p.s)} <span class="lr-note" style="font-weight:500;font-size:15px;">${esc(d?.p?.name||'')}</span></div><span class="so-badge ${a.c}">${a.t}</span></div>
+   <div><div class="card-title" style="margin:0 0 6px;">${esc(p.s)} <span class="lr-note" style="font-weight:500;font-size:15px;">${esc(d?.p?.name||DB.sum[p.s]?.name||'')}</span></div><span class="so-badge ${a.c}">${a.t}</span></div>
    <div class="row-actions"><button class="btn small secondary" onclick="openCo(${tick(p.s)})">Ver análise</button><button class="icon-btn" title="Editar" onclick="editP('${p.id}')">✎</button><button class="icon-btn" title="Remover" onclick="rmP('${p.id}')">✕</button></div></div>
-   <div class="iv-kv" style="grid-template-columns:repeat(auto-fit,minmax(120px,1fr));">
-    <div><span>Quantidade</span><b>${f(p.qty)}</b></div><div><span>Preço de compra</span><b>${f(p.price,'$')}</b></div><div><span>Preço atual</span><b>${f(a.px,'$')}</b></div>
-    <div><span>Valor atual</span><b>${f(a.val,'$')}</b></div><div><span>Ganho / perda</span><b class="${(a.gain??0)>=0?'pos':'neg'}">${a.gain!=null?(a.gain>=0?'+':'')+f(a.gain,'$')+' ('+f(a.gp,'%')+')':'—'}</b></div><div><span>Peso na carteira</span><b>${f(w,'%')}</b></div></div>
-   ${d?`<div class="sg-r" style="margin-top:12px;"><span>Nota da empresa hoje</span><b>${badge(d.global)}</b></div><div class="sg-r"><span>Perspetiva pelas notícias</span><b>${d.out.lab}</b></div>`:''}
-   ${a.why.length?`<ul class="wl-list" style="margin-top:12px;">${a.why.map(x=>`<li>${x}</li>`).join('')}</ul>`:''}${conc}
-   <p class="so-ref">Comprado em ${p.date?new Date(p.date).toLocaleDateString('pt-PT'):'—'}. Referências: ${ref({t:'Shefrin & Statman (1985), Journal of Finance (efeito disposição);',doi:'10.1111/j.1540-6261.1985.tb05002.x'})} ${ref({t:'Odean (1998), Journal of Finance;',doi:'10.1111/0022-1082.00072'})} ${ref({t:'Markowitz (1952), Journal of Finance (diversificação).',doi:'10.1111/j.1540-6261.1952.tb01525.x'})}</p></div>`}).join('');
+   <div class="iv-kv" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr));">
+    <div><span>Quantidade</span><b>${f(p.qty)}</b></div><div><span>Preço de compra</span><b>${f(p.price,'$')} ${esc(r.cur)}</b></div><div><span>Preço atual</span><b>${f(r.px,'$')} ${esc(r.cur)}</b></div>
+    <div><span>Valor atual</span><b>${fe(r.valE)}</b></div><div><span>Ganho / perda</span><b class="${(r.gain??0)>=0?'pos':'neg'}">${r.gain!=null?sg(r.gp)+f(r.gp,'%'):'—'}</b></div><div><span>Peso na carteira</span><b>${f(r.w,'%')}</b></div>
+    <div><span>S&amp;P 500 no mesmo período</span><b>${spy==null?'—':sg(spy)+f(spy,'%')}</b></div></div>
+   ${a.why.length?`<ul class="wl-list" style="margin-top:14px;">${a.why.map(x=>`<li>${x}</li>`).join('')}</ul>`:''}
+   <p class="so-ref">Comprado em ${p.date?new Date(p.date).toLocaleDateString('pt-PT'):'—'}. A comparação com o S&amp;P 500 conta a partir do dia em que registaste a compra na app. Referências: ${ref({t:'Shefrin & Statman (1985), Journal of Finance;',doi:'10.1111/j.1540-6261.1985.tb05002.x'})} ${ref({t:'Odean (1998), Journal of Finance;',doi:'10.1111/0022-1082.00072'})} ${ref({t:'Markowitz (1952), Journal of Finance.',doi:'10.1111/j.1540-6261.1952.tb01525.x'})}</p></div>`}).join('');
 }
-function resetForm(){EDIT=null;['c-sym','c-qty','c-price'].forEach(i=>$('#'+i).value='');$('#c-date').value=new Date().toISOString().slice(0,10);$('#c-add').textContent='Adicionar à carteira';$('#c-cancel').style.display='none';$('#c-form-t').textContent='Registar ação comprada'}
+function resetForm(){EDIT=null;['c-sym','c-qty','c-price'].forEach(i=>$('#'+i).value='');$('#c-date').value=today();$('#c-add').textContent='Adicionar à carteira';$('#c-cancel').style.display='none';$('#c-form-t').textContent='Registar ação comprada'}
 $('#c-add').addEventListener('click',async()=>{
  const s=$('#c-sym').value.trim().toUpperCase(),qty=+$('#c-qty').value,price=+$('#c-price').value,date=$('#c-date').value;
  if(!KEY){toast('Primeiro guarda a tua chave em Configuração & Guia');return}
- if(!s||!(qty>0)||!(price>0)){toast('Preenche símbolo, quantidade e preço');return}
- if(EDIT){const p=PF.find(x=>x.id===EDIT);Object.assign(p,{s,qty,price,date})}else PF.push({id:Date.now().toString(36),s,qty,price,date});
- LS.set('pf',PF);resetForm();renderCarteira();toast('Guardado');
- const q=await safe(api('quote',{symbol:s}));if(q?.c)QUOTES[s]=q;else toast('Não encontrei cotação para '+s+' — confirma o símbolo');
- await ensure(s);renderCarteira();
+ if(!s||!(qty>0)||!(price>0)){toast('Preenche o símbolo, a quantidade e o preço');return}
+ if(EDIT){Object.assign(DB.pf.find(x=>x.id===EDIT),{s,qty,price,date})}else DB.pf.push({id:Date.now().toString(36),s,qty,price,date,spy0:SPY.q?.c||null});
+ save();resetForm();renderCarteira();toast('Guardado');
+ const q=await safe(api('quote',{symbol:s}));if(q?.c)QUOTES[s]=q;else toast('Não encontrei cotação para '+s+'. Confirma o símbolo.');
+ await ensure(s);DB.pf.filter(x=>x.s===s).forEach(x=>{x.cur=CACHE[s]?.p?.currency||x.cur});save();pfAlerts();renderCarteira();
 });
 $('#c-cancel').addEventListener('click',resetForm);
-function editP(id){const p=PF.find(x=>x.id===id);EDIT=id;$('#c-sym').value=p.s;$('#c-qty').value=p.qty;$('#c-price').value=p.price;$('#c-date').value=p.date||'';$('#c-add').textContent='Guardar alterações';$('#c-cancel').style.display='';$('#c-form-t').textContent='Editar compra';window.scrollTo({top:0,behavior:'smooth'})}
-function rmP(id){if(!confirmRm())return;PF=PF.filter(x=>x.id!==id);LS.set('pf',PF);renderCarteira()}
-const confirmRm=()=>window.confirm('Remover esta compra da carteira?');
+function editP(id){const p=DB.pf.find(x=>x.id===id);EDIT=id;$('#c-sym').value=p.s;$('#c-qty').value=p.qty;$('#c-price').value=p.price;$('#c-date').value=p.date||'';$('#c-add').textContent='Guardar alterações';$('#c-cancel').style.display='';$('#c-form-t').textContent='Editar compra';window.scrollTo({top:0,behavior:'smooth'})}
+function rmP(id){if(!window.confirm('Remover esta compra da carteira?'))return;DB.pf=DB.pf.filter(x=>x.id!==id);save();renderCarteira()}
 
 /* ================= empresa ================= */
-async function openCo(s){CUR=s;switchView('empresa');if(!CACHE[s]||Date.now()-CACHE[s].ts>3600e3){$('#e-empty').style.display='none';$('#e-body').style.display='block';$('#e-head').innerHTML='<div class="card"><div class="empty">A analisar '+esc(s)+'… (pode demorar uns segundos)</div></div>';$('#e-tabs').innerHTML='';$('#e-content').innerHTML='';await ensure(s)}if(CUR===s)renderEmpresa();renderPainel()}
+async function openCo(s){CUR=s;SUB='resumo';switchView('empresa');if(!CACHE[s]?.out||Date.now()-CACHE[s].ts>3600e3){$('#e-empty').style.display='none';$('#e-body').style.display='block';$('#e-head').innerHTML='<div class="card"><div class="empty">A analisar '+esc(s)+'… (pode demorar uns segundos)</div></div>';$('#e-tabs').innerHTML='';$('#e-content').innerHTML='';await ensure(s)}if(CUR===s&&VIEW==='empresa')renderEmpresa()}
 const TABS=[['resumo','Resumo'],['fatores','Fatores'],['estrat','Estratégias'],['noticias','Notícias e cenários'],['grafico','Gráfico']];
 function renderEmpresa(){
  const d=CACHE[CUR]?.out?CACHE[CUR]:null;$('#e-empty').style.display=d?'none':'block';$('#e-body').style.display=d?'block':'none';if(!d)return;
  renderHead();
  $('#e-tabs').innerHTML=TABS.map(([k,n])=>`<button class="${SUB===k?'active':''}" onclick="SUB='${k}';renderEmpresa()">${n}</button>`).join('');
- $('#e-content').innerHTML=({resumo:tResumo,fatores:tFatores,estrat:tEstrat,noticias:tNoticias,grafico:()=>'<div class="card"><div id="tv"></div><p class="so-ref">Gráfico em tempo real fornecido pela TradingView.</p></div>'})[SUB](d);
+ $('#e-content').innerHTML=({resumo:tResumo,fatores:tFatores,estrat:tEstrat,noticias:tNoticias,grafico:()=>'<div class="card"><div id="tv"></div><p class="so-ref">Gráfico em tempo real fornecido pela TradingView, comparado com o S&amp;P 500 (SPY).</p></div>'})[SUB](d);
  if(SUB==='grafico')tv();
 }
-function renderHead(){const d=CACHE[CUR];if(!d||!$('#e-head'))return;const q=QUOTES[CUR]||d.q||{};
+function renderHead(){const d=CACHE[CUR];if(!d||!$('#e-head'))return;const q=QUOTES[CUR]||d.q||{},pe=eur(q.c,d.p.currency);
  $('#e-head').innerHTML=`<div class="hero"><div style="display:flex;gap:14px;align-items:center;min-width:0;">${d.p.logo?`<img class="so-logo" src="${esc(d.p.logo)}" alt="">`:''}<div style="min-width:0;"><div class="hero-label">${esc(d.p.finnhubIndustry||'')} · ${esc(CUR)}</div><div class="card-title" style="margin:0;font-size:24px;">${esc(d.p.name||CUR)}</div></div></div>
- <div><div class="hero-label">Preço (${esc(d.p.currency||'')})</div><div class="hero-value">${f(q.c,'$')}</div><div class="${q.dp>=0?'pos':'neg'}" style="font-weight:600;">${q.dp>=0?'+':''}${f(q.d,'$')} (${f(q.dp,'%')}) hoje</div></div>
+ <div><div class="hero-label">Preço (${esc(d.p.currency||'')})${d.p.currency&&d.p.currency!=='EUR'&&pe!=null?' · '+fe(pe):''}</div><div class="hero-value">${f(q.c,'$')}</div><div class="${q.dp>=0?'pos':'neg'}" style="font-weight:600;">${sg(q.dp)}${f(q.d,'$')} (${f(q.dp,'%')}) hoje</div></div>
  <div><div class="hero-label">Classificação geral</div><div style="font-size:18px;">${badge(d.global)}</div></div></div>`}
+function histChart(s){const H=DB.hist[s]||{},k=Object.keys(H).sort();if(k.length<2)return '<div class="helptext" style="margin:0;">A nota começou a ser registada hoje. A partir de amanhã vês aqui a evolução.</div>';
+ const W=600,Ht=150,x=i=>10+i*(W-20)/(k.length-1),y=v=>Ht-10-v*(Ht-20)/100,pts=k.map((d,i)=>`${x(i)},${y(H[d])}`).join(' ');
+ return `<svg viewBox="0 0 ${W} ${Ht}" style="width:100%;height:auto;"><line x1="10" x2="${W-10}" y1="${y(65)}" y2="${y(65)}" stroke="var(--income)" stroke-dasharray="4 4" opacity=".6"/><line x1="10" x2="${W-10}" y1="${y(45)}" y2="${y(45)}" stroke="var(--expense)" stroke-dasharray="4 4" opacity=".6"/><polyline points="${pts}" fill="none" stroke="var(--paper)" stroke-width="2.5" stroke-linejoin="round"/>${k.map((d,i)=>`<circle cx="${x(i)}" cy="${y(H[d])}" r="3.5" fill="${col(H[d])}"><title>${new Date(d).toLocaleDateString('pt-PT')}: ${H[d]}</title></circle>`).join('')}</svg>
+ <div class="pulse-axis"><span>${new Date(k[0]).toLocaleDateString('pt-PT')}</span><span>linhas: 65 (investir) e 45 (não investir)</span><span>${new Date(k[k.length-1]).toLocaleDateString('pt-PT')}</span></div>`}
+function sigBox(d){const c={g:'so-g',r:'so-r',a:'so-a',n:'so-n'}[d.sig.k];return `<div class="so-sig ${c}"><b>${d.sig.t}</b><span>${d.sig.x}</span></div>`}
 function tResumo(d){const inv=d.ST.filter(x=>x.score>=65).length,known=d.ST.filter(x=>x.score!=null).length;
- return `<div class="kpis">${kpi('Fatores principais (70%)',d.P??'—',verdict(d.P).t)}${kpi('Fatores secundários (30%)',d.S??'—',verdict(d.S).t)}${kpi('Estratégias a favor',inv+' de '+known,'dizem "Investir"')}</div>
- <div class="card"><div class="card-title">Perspetiva pelas notícias: ${d.out.lab}</div><p style="margin:0;">${d.out.txt.join(' ')}</p><p class="helptext">Confiança: ${d.out.conf}. É uma indicação de probabilidade, não uma previsão certa.</p></div>
+ return `<div class="card"><div class="card-title">Em poucas palavras</div><p style="margin:0 0 12px;font-size:16.5px;">${esc(d.plain)}</p>${sigBox(d)}</div>
+ <div class="kpis auto" style="margin-top:16px;">${kpi('Nota geral',d.global??'—',verdict(d.global).t)}${kpi('Próximos meses',d.short??'—',hzv(d.short).t+' · tendência, notícias, analistas')}${kpi('Próximos anos',d.long??'—',hzv(d.long).t+' · estratégias de longo prazo')}${kpi('Estratégias a favor',inv+' de '+known,'dizem "Investir"')}</div>
+ <div class="grid grid-2"><div class="card"><div class="card-title">Perspetiva pelas notícias: ${d.out.lab}</div><p style="margin:0;">${d.out.txt.join(' ')}</p><p class="helptext">Confiança: ${d.out.conf}. É uma indicação de probabilidade, não uma previsão certa.</p></div>
+ <div class="card"><div class="card-title">Próximos resultados</div>${d.cal?`<div style="font-family:var(--font-display);font-weight:700;font-size:26px;">${new Date(d.cal.date).toLocaleDateString('pt-PT',{day:'numeric',month:'long',year:'numeric'})}</div><p class="helptext">${d.cal.hour==='bmo'?'Antes da abertura da bolsa. ':d.cal.hour==='amc'?'Depois do fecho da bolsa. ':''}${d.cal.epsEstimate!=null?`Os analistas esperam um lucro de ${f(d.cal.epsEstimate,'$')} por ação. `:''}Nestes dias o preço costuma mexer muito; recebes um alerta 7 dias antes.</p>`:'<div class="helptext" style="margin:0;">Sem data anunciada nos próximos 4 meses.</div>'}</div></div>
  <div class="grid grid-2"><div class="card"><div class="card-title">Resumo por fator</div><div class="barlist">${d.F.map(x=>`<div class="brow"><div class="name">${x.nome.split(' (')[0]}</div><div class="track"><div class="fill" style="width:${x.score??0}%;background:${col(x.score)}"></div></div><div class="amt">${x.score??'—'}</div></div>`).join('')}</div>
  <p class="helptext">Escala 0–100 · ≥65 Investir · 45–64 Aguardar · &lt;45 Não investir.</p></div>
- <div class="card"><div class="card-title">O que dizem as estratégias</div>${d.ST.map(x=>`<div class="sg-r"><span>${x.n}</span><b>${badge(x.score)}</b></div>`).join('')}</div></div>`}
+ <div class="card"><div class="card-title">O que dizem as estratégias</div>${d.ST.map((x,i)=>`<div class="sg-r"><span>${x.n.split(' (')[0]}<br><span class="micro">prazo: ${HZ[i]}</span></span><b>${badge(x.score)}</b></div>`).join('')}</div></div>
+ <div class="card"><div class="card-title">Evolução da nota</div>${histChart(d.s)}</div>`}
 function tFatores(d){return d.F.map(x=>`<div class="card"><div class="card-title">${x.nome} ${badge(x.score)}</div><p class="helptext" style="margin-top:-8px;">Fator ${x.tipo.toLowerCase()} · ${x.desc}</p>
  <table><thead><tr><th>Métrica</th><th>Valor</th><th>Nota</th><th>O que significa</th></tr></thead><tbody>${x.it.map(i=>`<tr><td data-label="Métrica">${i[0]}</td><td data-label="Valor" class="num"><b>${f(i[1],i[2])}</b></td><td data-label="Nota" style="min-width:110px;">${i[3]??'—'}${barH(i[3])}</td><td data-label="Significado" class="micro" style="font-size:13px;">${i[4]}</td></tr>`).join('')}</tbody></table>
  <p class="so-ref">Referência: ${ref(x.ref)}</p></div>`).join('')}
-function tEstrat(d){return d.ST.map(x=>`<div class="card"><div class="card-title">${x.n} ${badge(x.score)}</div><p style="margin:0 0 8px;"><b>O que é:</b> ${x.o}</p><p style="margin:0 0 12px;"><b>Resultados históricos:</b> ${x.res}</p>
+function tEstrat(d){return `<div class="card"><div class="card-title">Cada estratégia tem o seu prazo</div><p style="margin:0;">O Momentum serve para <b>meses</b> (3 a 12). Graham, Buffett, Lynch e Dividendos servem para <b>anos</b>. Se pensas manter a ação muitos anos, dá mais peso às de longo prazo; se pensas em meses, ao Momentum e às notícias.</p>
+ <div class="so-tags" style="margin-top:12px;">${hzb('Próximos meses',d.short)}${hzb('Próximos anos',d.long)}</div></div>`+d.ST.map((x,i)=>`<div class="card"><div class="card-title">${x.n} ${badge(x.score)}</div><div class="so-tags" style="margin:-6px 0 10px;"><span class="so-badge so-n">Prazo: ${HZ[i]}</span></div><p style="margin:0 0 8px;"><b>O que é:</b> ${x.o}</p><p style="margin:0 0 12px;"><b>Resultados históricos:</b> ${x.res}</p>
  ${x.c.map(c=>`<div class="sg-r"><span><span class="${c.ok==null?'so-na':c.ok?'so-ok':'so-no'}">${c.ok==null?'○':c.ok?'✔':'✘'}</span>&nbsp; ${c.t}</span><b>${c.v||''}${c.ok==null?' <span class="micro">sem dados</span>':''}</b></div>`).join('')}
  <p class="so-ref">Referências: ${x.refs.map(ref).join(' · ')}</p></div>`).join('')}
 function newsList(a){return a.length?a.slice(0,20).map(x=>`<div class="lr so-nr ${x.sent>15?'inc':x.sent<-15?'exp':'neu'}"><div class="lr-dot">${x.sent>15?'+':x.sent<-15?'−':'·'}</div><div class="lr-main"><div class="lr-t" style="white-space:normal;"><a href="${esc(x.url)}" target="_blank">${esc(x.headline)}</a></div><div class="lr-s">${esc(x.source)}${x.peer?' · '+esc(x.peer):''} · ${new Date(x.datetime*1000).toLocaleString('pt-PT',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'})}</div></div></div>`).join(''):'<div class="empty">Sem notícias recentes.</div>'}
@@ -340,21 +466,45 @@ function tNoticias(d){const tone=s=>s>15?'positivo':s<-15?'negativo':'misto';
  <p class="helptext">As notícias vêm em inglês, das fontes originais.</p>`}
 function tv(){const c=$('#tv');c.innerHTML='<div class="tradingview-widget-container" style="height:100%"><div class="tradingview-widget-container__widget" style="height:100%"></div></div>';
  const s=document.createElement('script');s.src='https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js';s.async=true;
- s.innerHTML=JSON.stringify({autosize:true,symbol:CUR,interval:'D',range:'12M',timezone:'Europe/Lisbon',theme:'light',style:'1',locale:'br',allow_symbol_change:true,support_host:'https://www.tradingview.com'});
+ s.innerHTML=JSON.stringify({autosize:true,symbol:CUR,interval:'D',range:'12M',timezone:'Europe/Lisbon',theme:'light',style:'1',locale:'br',allow_symbol_change:true,compare_symbols:[{symbol:'AMEX:SPY',position:'SameScale'}],support_host:'https://www.tradingview.com'});
  c.firstChild.appendChild(s)}
 
+/* ================= comparar ================= */
+function renderComparar(){
+ const opts=allSyms();
+ document.querySelectorAll('.cmp-sel').forEach(el=>{const v=el.value;el.innerHTML='<option value="">— escolhe —</option>'+opts.map(s=>`<option value="${esc(s)}">${esc(s)}${DB.sum[s]?.name?' · '+esc(DB.sum[s].name):''}</option>`).join('');el.value=opts.includes(v)?v:''});
+ if(!opts.length)$('#cmp-out').innerHTML='<div class="card"><div class="empty">Adiciona empresas no Painel ou na Carteira para as comparares.</div></div>';
+}
+$('#cmp-go').addEventListener('click',async()=>{
+ const syms=[...new Set([...document.querySelectorAll('.cmp-sel')].map(x=>x.value).filter(Boolean))];
+ if(syms.length<2){toast('Escolhe pelo menos 2 empresas');return}
+ $('#cmp-out').innerHTML='<div class="card"><div class="empty">A analisar…</div></div>';
+ for(const s of syms)await ensure(s);
+ const D=syms.map(s=>CACHE[s]).filter(d=>d?.out);if(D.length<2){$('#cmp-out').innerHTML='<div class="card"><div class="empty">Não foi possível obter dados suficientes.</div></div>';return}
+ const R=[['Nota geral',d=>d.global,1,v=>badge(v)],['Próximos meses',d=>d.short,1,v=>v??'—'],['Próximos anos',d=>d.long,1,v=>v??'—'],['Estratégias a favor',d=>d.ST.filter(x=>x.score>=65).length,1,v=>v+' de 8'],
+  ...['val','rent','cresc','saude','mom','risco','anal','surp','news'].map(id=>[D[0].F.find(x=>x.id===id).nome.split(' (')[0],d=>d.F.find(x=>x.id===id).score,1,v=>v??'—']),
+  ['P/E',d=>d.m.pe>0?d.m.pe:null,-1,v=>f(v,'x')],['ROE',d=>d.m.roe,1,v=>f(v,'%')],['Margem líquida',d=>d.m.netM,1,v=>f(v,'%')],['Crescimento vendas (5 anos)',d=>d.m.revG5,1,v=>f(v,'%')],['Dívida/capital',d=>d.m.de,-1,v=>f(v,'x')],['Beta (risco)',d=>d.m.beta,-1,v=>f(v)],['Dividendo',d=>d.m.dy,1,v=>f(v,'%')],['Variação 12 meses',d=>d.m.r52,1,v=>f(v,'%')],
+  ...D[0].ST.map((x,i)=>[x.n.split(' (')[0],d=>d.ST[i].score,1,v=>badge(v)])];
+ const cols=`grid-template-columns:minmax(150px,1.3fr) repeat(${D.length},minmax(110px,1fr));`;
+ $('#cmp-out').innerHTML=`<div class="card"><div class="card-title">Lado a lado</div><div class="so-cmp"><div class="so-cmp-r so-cmp-h" style="${cols}"><span></span>${D.map(d=>`<span><b>${esc(d.s)}</b><br><span class="micro">${esc(d.p.name||'')}</span></span>`).join('')}</div>
+ ${R.map(([l,fn,dir,fmt])=>{const vals=D.map(fn),nums=vals.filter(v=>v!=null),best=nums.length>1?(dir>0?Math.max(...nums):Math.min(...nums)):null;return `<div class="so-cmp-r" style="${cols}"><span>${l}</span>${vals.map(v=>`<span class="${v!=null&&v===best?'so-best':''}">${fmt(v)}</span>`).join('')}</div>`}).join('')}
+ </div><p class="helptext">A verde: o melhor valor em cada linha. Lembra-te: nenhuma linha decide sozinha.</p></div>
+ <div class="card"><div class="card-title">Em poucas palavras</div>${D.map(d=>`<div class="goal-h">${esc(d.s)}</div><p style="margin:0 0 8px;">${esc(d.plain)}</p>${sigBox(d)}`).join('')}</div>`;
+});
+
 /* ================= glossário ================= */
-const GL=[['P/E (Preço/Lucro)','Preço da ação ÷ lucro por ação. Diz quantos anos de lucro pagas.','p/price-earningsratio'],['P/B (Preço/Valor Contabilístico)','Preço ÷ património líquido por ação.','p/price-to-bookratio'],['P/S (Preço/Vendas)','Valor da empresa em bolsa ÷ vendas anuais.','p/price-to-salesratio'],['PEG','P/E ÷ crescimento dos lucros. Abaixo de 1 = barato face ao crescimento.','p/pegratio'],['Rendimento dos lucros','Lucro ÷ preço (o inverso do P/E). Comparável a uma taxa de juro.','e/earningsyield'],['ROE','Lucro ÷ capital dos acionistas.','r/returnonequity'],['ROA','Lucro ÷ total de ativos.','r/returnonassets'],['ROI','Lucro ÷ capital investido.','r/returnoninvestment'],['Margem bruta','(Vendas − custo direto) ÷ vendas.','g/grossmargin'],['Margem operacional','Lucro operacional ÷ vendas.','o/operatingmargin'],['Margem líquida','Lucro final ÷ vendas.','n/net_margin'],['EPS (Lucro por ação)','Lucro total ÷ número de ações.','e/eps'],['Dívida/Capital próprio','Dívida total ÷ capital dos acionistas.','d/debtequityratio'],['Liquidez corrente','Ativos de curto prazo ÷ dívidas de curto prazo.','c/currentratio'],['Beta','Quanto a ação oscila face ao mercado (1 = igual).','b/beta'],['Momentum','Tendência de ações que sobem continuarem a subir no curto prazo.','m/momentum_investing'],['Rendimento de dividendo','Dividendo anual ÷ preço da ação.','d/dividendyield'],['Taxa de distribuição (payout)','Parte do lucro paga em dividendos.','d/dividendpayoutratio'],['Surpresa de resultados','Diferença entre o lucro real e o previsto pelos analistas.','e/earningssurprise'],['Efeito disposição','Tendência para vender cedo demais o que ganha e manter tempo demais o que perde.','d/disposition-effect'],['Diversificação','Espalhar o dinheiro por várias empresas e setores para reduzir o risco.','d/diversification'],['Valor de mercado','Preço × número de ações.','m/marketcapitalization']];
+const GL=[['P/E (Preço/Lucro)','Preço da ação ÷ lucro por ação. Diz quantos anos de lucro pagas.','p/price-earningsratio'],['P/B (Preço/Valor Contabilístico)','Preço ÷ património líquido por ação.','p/price-to-bookratio'],['P/S (Preço/Vendas)','Valor da empresa em bolsa ÷ vendas anuais.','p/price-to-salesratio'],['PEG','P/E ÷ crescimento dos lucros. Abaixo de 1 = barato face ao crescimento.','p/pegratio'],['Rendimento dos lucros','Lucro ÷ preço (o inverso do P/E). Comparável a uma taxa de juro.','e/earningsyield'],['ROE','Lucro ÷ capital dos acionistas.','r/returnonequity'],['ROA','Lucro ÷ total de ativos.','r/returnonassets'],['ROI','Lucro ÷ capital investido.','r/returnoninvestment'],['Margem bruta','(Vendas − custo direto) ÷ vendas.','g/grossmargin'],['Margem operacional','Lucro operacional ÷ vendas.','o/operatingmargin'],['Margem líquida','Lucro final ÷ vendas.','n/net_margin'],['EPS (Lucro por ação)','Lucro total ÷ número de ações.','e/eps'],['Dívida/Capital próprio','Dívida total ÷ capital dos acionistas.','d/debtequityratio'],['Liquidez corrente','Ativos de curto prazo ÷ dívidas de curto prazo.','c/currentratio'],['Beta','Quanto a ação oscila face ao mercado (1 = igual).','b/beta'],['Momentum','Tendência de ações que sobem continuarem a subir no curto prazo.','m/momentum_investing'],['Rendimento de dividendo','Dividendo anual ÷ preço da ação.','d/dividendyield'],['Taxa de distribuição (payout)','Parte do lucro paga em dividendos.','d/dividendpayoutratio'],['Surpresa de resultados','Diferença entre o lucro real e o previsto pelos analistas.','e/earningssurprise'],['S&P 500','Índice das 500 maiores empresas dos EUA; serve de referência para saber se estás a bater o mercado.','s/sp500'],['Efeito disposição','Tendência para vender cedo demais o que ganha e manter tempo demais o que perde.','d/disposition-effect'],['Diversificação','Espalhar o dinheiro por várias empresas e setores para reduzir o risco.','d/diversification'],['Valor de mercado','Preço × número de ações.','m/marketcapitalization']];
 $('#g-list').innerHTML=GL.map(g=>`<div class="sg-r"><span style="color:var(--text);"><b>${g[0]}</b><br><span class="micro" style="font-size:13.5px;">${g[1]}</span></span><b><a class="micro" href="https://www.investopedia.com/terms/${g[2]}.asp" target="_blank">Investopedia</a></b></div>`).join('');
 
 /* ================= configuração e arranque ================= */
-$('#cfg-key').value=KEY;
-$('#cfg-save').addEventListener('click',()=>{KEY=$('#cfg-key').value.trim();LS.set('fh_key',KEY);toast(KEY?'Chave guardada':'Chave removida');if(KEY){boot();switchView('painel')}});
-$('#cfg-clear').addEventListener('click',()=>{if(!window.confirm('Remover todas as empresas do Painel? (a carteira mantém-se)'))return;WL=[];LS.set('wl',WL);renderPainel();toast('Empresas removidas')});
-$('#btn-refresh').addEventListener('click',async()=>{await refreshQuotes();if(CUR){await ensure(CUR,true);renderEmpresa()}});
+$('#cfg-save').addEventListener('click',()=>{DB.key=$('#cfg-key').value.trim();save();toast(DB.key?'Chave guardada':'Chave removida');if(DB.key){boot();switchView('painel')}});
+$('#cfg-clear').addEventListener('click',()=>{if(!window.confirm('Remover todas as empresas do Painel? (a carteira mantém-se)'))return;DB.wl=[];save();toast('Empresas removidas')});
+$('#cfg-notify').addEventListener('change',async e=>{if(e.target.checked){if(!('Notification' in window)){toast('Este browser não suporta notificações');e.target.checked=false;return}const p=await Notification.requestPermission();if(p!=='granted'){toast('Notificações não autorizadas');e.target.checked=false;return}}DB.cfg.notify=e.target.checked;save()});
+$('#btn-refresh').addEventListener('click',async()=>{toast('A atualizar…');await refreshQuotes();if(CUR){await ensure(CUR,true);if(VIEW==='empresa')renderEmpresa()}});
 let timers=[];
-function boot(){timers.forEach(clearInterval);refreshQuotes();
- (async()=>{for(const s of PF.map(p=>p.s))await ensure(s);renderCarteira()})();
- timers=[setInterval(refreshQuotes,60e3),setInterval(()=>{if(CUR)loadNews(CUR);PF.forEach(p=>{if(p.s!==CUR)loadNews(p.s)})},10*60e3),setInterval(async()=>{for(const s of allSyms().filter(s=>CACHE[s]))await loadAll(s);renderEmpresa();renderCarteira()},60*60e3)]}
-resetForm();renderPainel();renderCarteira();
-if(!KEY){status('sem chave');switchView('config');toast('Cola a tua chave Finnhub para começar')}else boot();
+function boot(){timers.forEach(clearInterval);
+ (async()=>{await loadFX();await loadSPY();await refreshQuotes();for(const s of allSyms())await ensure(s);pfAlerts();renderView()})();
+ timers=[setInterval(refreshQuotes,60e3),setInterval(()=>{allSyms().filter(s=>CACHE[s]).forEach(s=>loadNews(s))},10*60e3),setInterval(async()=>{await loadFX();await loadSPY();for(const s of allSyms())await analyseFull(s);pfAlerts();renderView()},60*60e3)]}
+function start(){started=true;KEY=DB.key;$('#cfg-key').value=KEY;$('#cfg-notify').checked=!!DB.cfg.notify;resetForm();renderAll();
+ if(!KEY){switchView('config');toast('Cola a tua chave Finnhub para começar')}else boot()}
+if(window.firebaseBridge)startAuth();else{let w=0;const iv=setInterval(()=>{if(window.firebaseBridge||++w>40){clearInterval(iv);startAuth()}},100)}

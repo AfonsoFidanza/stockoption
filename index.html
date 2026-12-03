@@ -14,9 +14,54 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
-<link rel="stylesheet" href="style.css?v=1">
+<link rel="stylesheet" href="style.css?v=2">
+<script type="module">
+  // Configuração do projeto Firebase da StockOption (cola aqui o bloco firebaseConfig).
+  const firebaseConfig = {
+    apiKey: "AIzaSyBobg6I8dRYRpjQ1bezgoAzClH9xZhgA7I",
+    authDomain: "stockoption-fecdf.firebaseapp.com",
+    projectId: "stockoption-fecdf",
+    storageBucket: "stockoption-fecdf.firebasestorage.app",
+    messagingSenderId: "424209603710",
+    appId: "1:424209603710:web:94a5fd49d5a2ea4a8ccc2f"
+  };
+
+  if (firebaseConfig) {
+    const { initializeApp } = await import('https://www.gstatic.com/firebasejs/12.15.0/firebase-app.js');
+    const { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } = await import('https://www.gstatic.com/firebasejs/12.15.0/firebase-auth.js');
+    const { getFirestore, doc, setDoc, onSnapshot } = await import('https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore.js');
+    const fbApp = initializeApp(firebaseConfig);
+    const fbAuth = getAuth(fbApp);
+    const fbDb = getFirestore(fbApp);
+    const ref = () => doc(fbDb, 'stockoption', fbAuth.currentUser.uid);
+    window.firebaseBridge = {
+      configured: true,
+      signIn: (email, password) => signInWithEmailAndPassword(fbAuth, email, password),
+      signOut: () => signOut(fbAuth),
+      onAuthChanged: (cb) => onAuthStateChanged(fbAuth, cb),
+      saveData: (data) => setDoc(ref(), data),
+      subscribe: (onData, onError) => onSnapshot(ref(), onData, onError),
+      ready: true
+    };
+  } else {
+    window.firebaseBridge = { configured: false, ready: true };
+  }
+  window.dispatchEvent(new Event('firebase-bridge-ready'));
+</script>
 </head>
 <body>
+
+<div class="login-overlay" id="login-overlay" style="display:none;">
+  <div class="login-box">
+    <h1 class="login-title">StockOption</h1>
+    <p class="login-sub">Inicia sessão para teres os mesmos dados no computador e no telemóvel.</p>
+    <div class="field" style="margin-bottom:12px;"><label>Email</label><input type="email" id="login-email" autocomplete="username"></div>
+    <div class="field" style="margin-bottom:16px;"><label>Password</label><input type="password" id="login-password" autocomplete="current-password"></div>
+    <button class="btn" id="login-btn" style="width:100%;">Entrar</button>
+    <p class="login-error" id="login-error" style="display:none;"></p>
+    <p style="text-align:center; margin-top:10px;"><a href="#" id="login-local-only" style="font-size:12.5px; color:var(--text-dim);">Continuar sem login (só neste dispositivo)</a></p>
+  </div>
+</div>
 
 <div id="more-sheet" aria-hidden="true"><div class="ms-scrim"></div><div class="ms-panel" role="dialog" aria-label="Mais opções">
   <div class="ms-grab"></div><div class="ms-title">Ir para</div><div class="ms-grid" id="ms-grid"></div>
@@ -33,15 +78,19 @@
     </div>
     <div class="tb-actions">
       <span class="tb-sync" id="tb-sync"><i></i><span>a iniciar…</span></span>
+      <button class="so-bell" id="so-bell" aria-label="Alertas"><svg class="ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span id="so-bell-n" style="display:none;">0</span></button>
       <button class="tb-btn" id="btn-refresh"><svg class="ic" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>Atualizar</span></button>
+      <button class="tb-btn danger-txt" id="btn-logout"><span>Sair</span></button>
     </div>
   </header>
   <div class="shell">
   <aside class="sidebar">
     <nav class="navlist">
       <button data-view="painel" class="active"><svg class="ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg><span class="nl">Painel</span></button>
+      <button data-view="alertas"><svg class="ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span class="nl">Alertas</span><span class="nav-dot" id="nav-alert-dot" style="display:none;"></span></button>
       <button data-view="carteira"><svg class="ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/><path d="M2 13h20"/></svg><span class="nl">A minha carteira</span></button>
       <button data-view="empresa"><svg class="ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg><span class="nl">Análise da empresa</span></button>
+      <button data-view="comparar"><svg class="ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="18" rx="1.5"/><rect x="14" y="3" width="7" height="18" rx="1.5"/></svg><span class="nl">Comparar</span></button>
       <button data-view="glossario"><svg class="ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><span class="nl">Glossário</span></button>
       <hr class="nav-sep cfg-sep">
       <button data-view="config"><svg class="ic" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg><span class="nl">Configuração &amp; Guia</span></button>
@@ -54,6 +103,7 @@
     <section id="view-dashboard" class="view active" data-v="painel">
       <h1 class="page-title">Painel</h1>
       <div class="kpis" id="p-kpis"></div>
+      <div class="card"><div class="card-title">Alertas recentes</div><div class="lr-wrap" id="p-alerts"></div></div>
       <div class="card">
         <div class="card-title">Adicionar empresa</div>
         <div class="field"><label>Procurar por nome ou símbolo</label><input type="text" id="q" placeholder="ex: Apple, MSFT, Nvidia" autocomplete="off"></div>
@@ -61,7 +111,7 @@
       </div>
       <h2 class="sec-h">As minhas empresas</h2>
       <div class="card"><div class="lr-wrap" id="p-list"></div>
-        <p class="helptext">Preços atualizados a cada minuto · notícias a cada 10 minutos · análise completa a cada hora (enquanto a app está aberta).</p></div>
+        <p class="helptext"><span id="upd">A carregar…</span> · preços a cada minuto · notícias a cada 10 minutos · análise completa a cada hora (enquanto a app está aberta).</p></div>
       <div class="card"><div class="helptext" style="margin:0;">⚠️ Ferramenta educativa de apoio à decisão, <b>não é aconselhamento financeiro</b>. Resultados passados das estratégias não garantem resultados futuros.</div></div>
     </section>
 
@@ -80,6 +130,7 @@
         <p class="helptext" style="margin-top:-4px;">Usa a mesma moeda em que a ação está cotada (ex: dólares para ações dos EUA). Se compraste em várias vezes, regista cada compra.</p>
         <button class="btn" id="c-add">Adicionar à carteira</button> <button class="btn secondary" id="c-cancel" style="display:none;">Cancelar edição</button>
       </div>
+      <div class="card"><div class="card-title">Distribuição por setor</div><div id="c-sec"></div></div>
       <h2 class="sec-h">Posições e o que fazer</h2>
       <div id="c-list"></div>
       <div class="card"><div class="helptext" style="margin:0;">As sugestões olham para a frente (indicadores atuais, analistas, tendência e notícias), não para o preço a que compraste. Ferramenta educativa, <b>não é aconselhamento financeiro</b>.</div></div>
@@ -94,6 +145,28 @@
         <div class="subtabs" id="e-tabs"></div>
         <div id="e-content"></div>
       </div>
+    </section>
+
+    <!-- ============ ALERTAS ============ -->
+    <section id="view-alertas" class="view" data-v="alertas">
+      <h1 class="page-title">Alertas</h1>
+      <div class="card"><div class="helptext" style="margin:0;">A app avisa-te quando: a nota de uma empresa muda de categoria · há um <b>sinal forte</b> (nota, estratégias e notícias concordam) · há um <b>sinal misto</b> (nota boa, mas estratégias ou notícias não acompanham) · uma empresa é boa para <b>meses</b> mas não para <b>anos</b> (ou o contrário) · faltam 7 dias ou menos para os resultados · o preço mexe 5% ou mais num dia · as notícias ficam muito negativas · a carteira fica concentrada numa empresa (mais de 25%) ou num setor (mais de 40%).</div></div>
+      <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;"><div class="card-title" style="margin:0;">Todos os alertas</div><button class="btn small secondary" id="a-clear">Limpar</button></div><div class="lr-wrap" id="a-list"></div></div>
+    </section>
+
+    <!-- ============ COMPARAR ============ -->
+    <section id="view-comparar" class="view" data-v="comparar">
+      <h1 class="page-title">Comparar empresas</h1>
+      <div class="card">
+        <div class="card-title">Escolhe 2 ou 3 empresas</div>
+        <div class="form-row">
+          <div class="field"><label>Empresa 1</label><select class="cmp-sel"></select></div>
+          <div class="field"><label>Empresa 2</label><select class="cmp-sel"></select></div>
+          <div class="field"><label>Empresa 3 (opcional)</label><select class="cmp-sel"></select></div>
+        </div>
+        <button class="btn" id="cmp-go">Comparar</button>
+      </div>
+      <div id="cmp-out"></div>
     </section>
 
     <!-- ============ GLOSSÁRIO ============ -->
@@ -114,10 +187,20 @@
         </div>
         <button class="btn" id="cfg-save">Guardar chave</button>
       </div>
+      <div class="card">
+        <div class="card-title">Sincronização</div>
+        <p class="helptext" style="margin-top:-6px;" id="cfg-sync"></p>
+      </div>
+      <div class="card">
+        <div class="card-title">Notificações</div>
+        <div class="feat-row"><div class="ft"><b>Mostrar alertas como notificação</b><span>Enquanto a app estiver aberta (no computador). No iPhone os alertas aparecem dentro da app, no sino.</span></div><input type="checkbox" id="cfg-notify"></div>
+      </div>
       <div class="card gd-card">
         <div class="card-title">Como usar</div>
         <details class="gd-d" open><summary>Classificação</summary><p>Cada empresa recebe uma nota de 0 a 100: <b>≥ 65 Investir</b>, <b>45–64 Aguardar</b>, <b>&lt; 45 Não investir</b>. Os fatores principais (valorização, rentabilidade, crescimento, saúde financeira) valem 70%; os secundários (tendência do preço, risco, analistas, surpresas nos resultados, notícias) valem 30%.</p></details>
         <details class="gd-d"><summary>Estratégias</summary><p>Oito estratégias conhecidas (Graham, Greenblatt, Piotroski, Lynch, Qualidade/Buffett, Momentum, Baixa Volatilidade, Dividendos) avaliam a empresa com as suas próprias regras, com os resultados históricos e a fonte de cada uma.</p></details>
+        <details class="gd-d"><summary>Sinais e prazos</summary><p>Não decidas só pela nota. O <b>sinal forte</b> só aparece quando a nota é boa, pelo menos 4 das 8 estratégias dizem "Investir" e as notícias não são negativas. Cada empresa tem também uma avaliação para os <b>próximos meses</b> (tendência, notícias, analistas, resultados) e outra para os <b>próximos anos</b> (Graham, Buffett, Lynch, Greenblatt, Piotroski, Baixa Volatilidade e Dividendos).</p></details>
+        <details class="gd-d"><summary>Carteira em euros</summary><p>Os valores convertem-se para euros com a taxa de câmbio oficial do Banco Central Europeu, atualizada todos os dias. A comparação com o S&amp;P 500 conta a partir do dia em que registas a compra na app.</p></details>
         <details class="gd-d"><summary>Notícias e cenários</summary><p>Lê as notícias da empresa (14 dias) e dos concorrentes (7 dias), mede o tom com um dicionário financeiro (Loughran &amp; McDonald, 2011), deteta temas e explica o que costuma acontecer em cada caso, com base em estudos. É uma indicação de probabilidade, não uma certeza.</p></details>
         <details class="gd-d"><summary>No telemóvel</summary><p>O botão <b>Menu</b> abre todos os separadores. Para ter ícone: Safari / Partilhar / <i>Adicionar ao ecrã principal</i> (Android: Chrome / ⋮ / Adicionar ao ecrã principal). Se vires a versão antiga, abre o link com <code>?v=2</code> no fim.</p></details>
         <details class="gd-d"><summary>Limitações</summary><p>No plano grátis da Finnhub os dados fundamentais estão completos sobretudo para empresas dos EUA. As notícias vêm em inglês das fontes originais.</p></details>
@@ -134,6 +217,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="app.js?v=1"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>
